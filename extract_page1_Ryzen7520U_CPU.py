@@ -5,6 +5,10 @@ Adapted for Windows + AMD Ryzen 5 7520U (4 CPU cores / 8 threads),
 - Does not install or attempt NVIDIA CUDA / DirectML GPU acceleration.
 - Uses conservative CPU threading and limited parallel PDF rendering.
 - Repairs missing numeric cells in existing Excel files.
+python extract_page1_Ryzen7520U_CPU.py "D:\eci_downloaded_pdfs\Alluri Sitharama Raju\28 - Araku Valley" --fresh
+if errorlevel 1 exit /b
+
+D:\eci_downloaded_pdfs\Alluri Sitharama Raju\28 - Araku Valley
 """
 
 import os
