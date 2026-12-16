@@ -1,14 +1,12 @@
-"""
+r"""
 Electoral Roll Page 1 Batch Extractor -> Excel
 Adapted for Windows + AMD Ryzen 5 7520U (4 CPU cores / 8 threads),
 13.8 GB RAM, AMD Radeon 610M integrated graphics, CPU-only OCR.
 - Does not install or attempt NVIDIA CUDA / DirectML GPU acceleration.
 - Uses conservative CPU threading and limited parallel PDF rendering.
 - Repairs missing numeric cells in existing Excel files.
-python extract_page1_Ryzen7520U_CPU.py "D:\eci_downloaded_pdfs\Alluri Sitharama Raju\28 - Araku Valley" --fresh
-if errorlevel 1 exit /b
+python extract_page1_Ryzen7520U_CPU.py "C:\Users\ADMIN\Downloads\55 - Champawat" --fresh
 
-D:\eci_downloaded_pdfs\Alluri Sitharama Raju\28 - Araku Valley
 """
 
 import os
@@ -32,6 +30,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from hindi_page1 import DEVANAGARI, is_hindi_filename, read_hindi_lines, translate_line
 
 try:
     import numpy as np
@@ -257,8 +257,22 @@ def render_page1_image(pdf_path, target_width=1350, y_top_ratio=0.0, y_bot_ratio
         rect = page.rect
         words = page.get_text("words") if y_top_ratio == 0.0 else []
         if len(words) > 20:
+            if any(DEVANAGARI.search(word[4]) for word in words):
+                lines = {}
+                for word in words:
+                    lines.setdefault(word[5:7], []).append(word)
+                words = [
+                    (min(w[0] for w in line), min(w[1] for w in line),
+                     max(w[2] for w in line), max(w[3] for w in line),
+                     " ".join(w[4] for w in line))
+                    for line in lines.values()
+                ]
             boxes = [make_box(w[0], w[1], w[2], w[3], w[4]) for w in words]
-            return boxes, float(rect.width), float(rect.height), None
+            if not is_hindi_filename(pdf_path) or any(DEVANAGARI.search(b["text"]) for b in boxes):
+                return boxes, float(rect.width), float(rect.height), None
+
+        if y_top_ratio == 0.0 and is_hindi_filename(pdf_path):
+            target_width = max(target_width, 3200)
 
         scale = target_width / float(rect.width)
         full_w = float(rect.width) * scale
@@ -286,6 +300,25 @@ def get_page1_boxes(pdf_path, pre_rendered=None):
         return digital_boxes, full_w, full_h, None
 
     img_bgr, y_offset_px, pix = payload
+    hindi_hint = is_hindi_filename(pdf_path)
+    if cv2 is None:
+        png = pix.tobytes("png")
+    else:
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        ink = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY_INV)[1]
+        horizontal = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(1, int(full_w / 15))), np.uint8))
+        vertical = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(1, int(full_h / 30)), 1), np.uint8))
+        rules = cv2.dilate(horizontal | vertical, np.ones((3, 3), np.uint8))
+        gray[rules != 0] = 255
+        png = cv2.imencode(".png", gray)[1].tobytes()
+    hindi_lines = read_hindi_lines(png, required=hindi_hint)
+    if hindi_lines is not None:
+        boxes = [
+            make_box(x1, y1 + y_offset_px, x2, y2 + y_offset_px, value)
+            for x1, y1, x2, y2, value in hindi_lines
+        ]
+        return boxes, full_w, full_h, img_bgr
+
     ocr = get_rapid_ocr()
     if ocr is not None:
         try:
@@ -616,6 +649,9 @@ def join_boxes_as_lines(boxes):
 def parse_page1_data(pdf_path, pre_rendered=None):
     """Extracts ALL fields from Page 1 (Header, Section 1, 2, 3, and 4)."""
     boxes, w, h, img_bgr = get_page1_boxes(pdf_path, pre_rendered=pre_rendered)
+    hindi = any(DEVANAGARI.search(box["text"]) for box in boxes)
+    if hindi:
+        boxes = [{**box, "text": translate_line(box["text"])} for box in boxes]
 
     sec1_box = find_box(boxes, r"Details\s*of\s*Revision", y_min=0.10 * h, y_max=0.30 * h)
     sec2_box = find_box(boxes, r"Details\s*of\s*part", y_min=0.25 * h, y_max=0.50 * h)
@@ -639,9 +675,10 @@ def parse_page1_data(pdf_path, pre_rendered=None):
         if m:
             assembly_const = m.group(1).strip()
 
-    part_no = extract_right_of_label(boxes, r"Part\s*Number", 0.0, y_sec1_top, 0.70 * w, x_max=w)
+    part_x_min = 0.65 * w if hindi else 0.70 * w
+    part_no = extract_right_of_label(boxes, r"Part\s*Number", 0.0, y_sec1_top, part_x_min, x_max=w)
     if not part_no:
-        part_lbl = find_box(boxes, r"Part\s*Number", y_min=0.0, y_max=y_sec1_top, x_min=0.70 * w, x_max=w)
+        part_lbl = find_box(boxes, r"Part\s*Number", y_min=0.0, y_max=y_sec1_top, x_min=part_x_min, x_max=w)
         if part_lbl:
             part_no = part_lbl["text"]
     part_m = re.search(r"\d+", str(part_no))
@@ -649,6 +686,8 @@ def parse_page1_data(pdf_path, pre_rendered=None):
 
     y_ac_bottom = ac_lbl["y2"] if ac_lbl else 0.10 * h
     pc_boxes = [b for b in boxes if y_ac_bottom < b["cy"] < y_sec1_top]
+    if hindi:
+        pc_boxes = [b for b in boxes if "Parliamentary Constituency" in b["text"]]
     pc_text = join_boxes_reading_order(pc_boxes)
     pc_m = re.search(r"located\s*[:;\-\s]*(.+)$", pc_text, re.IGNORECASE)
     if pc_m:

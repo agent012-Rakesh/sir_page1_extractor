@@ -21,9 +21,13 @@ Example:
 
 Tesseract executable default:
   C:\\Program Files\\Tesseract-OCR\\tesseract.exe
+
+  D:\\ACPC\\champawat\\55 - Champawat
 """
 
 import argparse
+import os
+from concurrent.futures import ThreadPoolExecutor
 import re
 import sys
 import time
@@ -151,11 +155,12 @@ def ocr_epic(card, lang):
         cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                              cv2.THRESH_BINARY, 31, 11),
     ]
-    candidates = []
     for variant in variants:
         raw = ocr_text(variant, lang, 7, "-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-        candidates.extend(EPIC_RE.findall(raw.upper().replace(" ", "")))
-    return candidates[0].upper() if candidates else ""
+        match = EPIC_RE.search(raw.upper().replace(" ", ""))
+        if match:
+            return match.group()
+    return ""
 
 
 def ocr_serial(card, lang):
@@ -244,6 +249,14 @@ def workbook(path, fresh=False):
     return wb, ws, done
 
 
+def read_card(img, box, lang):
+    x, y, w, h = box
+    px, py = max(2, int(w * 0.008)), max(2, int(h * 0.012))
+    card = img[y+py:y+h-py, x+px:x+w-px]
+    raw = ocr_text(preprocess_card(card), lang, 6)
+    return raw, ocr_epic(card, lang), ocr_serial(card, lang)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("input_folder")
@@ -251,9 +264,13 @@ def main():
     ap.add_argument("--tesseract", default=DEFAULT_TESSERACT)
     ap.add_argument("--dpi", type=int, default=240)
     ap.add_argument("--lang", default="eng")
+    ap.add_argument("--workers", type=int, default=min(3, os.cpu_count() or 1))
     ap.add_argument("--max-pdfs", type=int, default=0)
     ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
+    if args.workers < 1:
+        ap.error("--workers must be positive")
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
     root, out = Path(args.input_folder), Path(args.output)
     if not root.exists():
@@ -275,6 +292,9 @@ def main():
     print(f"PDFs: {len(pdfs)} | DPI: {args.dpi} | card-border detection enabled")
 
     started = time.time()
+    print("Voter cards start on PDF page 3. For cover pages use extract_page1_Ryzen7520U_CPU.py.")
+    if any("-HIN-" in p.name.upper() for p in pdfs):
+        print("WARNING: Hindi PDFs detected. The voter field parser expects English labels.", flush=True)
     for i, pdf in enumerate(pdfs, 1):
         print(f"\n[{i}/{len(pdfs)}] {pdf.name}", flush=True)
         t0 = time.time()
@@ -291,16 +311,16 @@ def main():
                 if len(boxes) not in (30,):
                     print(f"  WARNING page {page_index+1}: detected {len(boxes)} card borders (expected 30)", flush=True)
 
-                for card_idx, (x, y, w, h) in enumerate(boxes, 1):
-                    # Slightly inset from border; don't cut off text at the edges.
-                    px, py = max(2, int(w * 0.008)), max(2, int(h * 0.012))
-                    card = img[max(0, y+py):min(img.shape[0], y+h-py),
-                               max(0, x+px):min(img.shape[1], x+w-px)]
-                    proc = preprocess_card(card)
-                    raw = ocr_text(proc, args.lang, 6)
+                print(f"  Page {page_index+1}/{len(doc)}: reading {len(boxes)} cards with {args.workers} workers", flush=True)
+                with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                    jobs = [pool.submit(read_card, img, box, args.lang) for box in boxes]
+                    results = []
+                    for job in jobs:
+                        results.append(job.result())
+                        if len(results) % 5 == 0:
+                            print(f"    {len(results)}/{len(boxes)} cards", flush=True)
+                for card_idx, (raw, epic, serial) in enumerate(results, 1):
                     fields = parse_fields(raw)
-                    epic = ocr_epic(card, args.lang)
-                    serial = ocr_serial(card, args.lang)
 
                     missing = [k for k, v in [
                         ("Serial", serial), ("Name", fields["name"]), ("Age", fields["age"]),
